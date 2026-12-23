@@ -1,0 +1,96 @@
+name: PostgreSQL Integration Tests
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  postgres-integration:
+    name: PostgreSQL integration tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_USER: recongrid
+          POSTGRES_PASSWORD: recongrid
+          POSTGRES_DB: recongrid
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U recongrid -d recongrid"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://recongrid:recongrid@127.0.0.1:5433/recongrid
+      TEST_DATABASE_URL: postgresql+asyncpg://recongrid:recongrid@127.0.0.1:5433/recongrid
+      POSTGRES_TEST_DATABASE_URL: postgresql+asyncpg://recongrid:recongrid@127.0.0.1:5433/recongrid
+      ENV: development
+      ENABLE_DEMO: "true"
+      RAZORPAY_WEBHOOK_SECRET: ci-test-webhook-secret #Test-only value
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stop native PostgreSQL service
+        run: sudo systemctl stop postgresql || true
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+          cache-dependency-path: "backend/requirements.txt"
+
+      - name: Install backend dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+          pip install -e .
+
+      - name: Wait for PostgreSQL socket
+        run: |
+          python -c "
+          import socket, time
+          for i in range(20):
+              try:
+                  s = socket.create_connection(('127.0.0.1', 5433), timeout=2)
+                  s.close()
+                  print('PostgreSQL port 5433 is open and ready!')
+                  break
+              except Exception as e:
+                  print(f'Waiting for Postgres (attempt {i+1}/20)... {e}')
+                  time.sleep(1)
+          else:
+              raise SystemExit('Timed out waiting for PostgreSQL on 127.0.0.1:5433')
+          "
+
+      # A separate empty database, so the tests below still start the way they did before.
+      - name: Check Alembic migrations against the models
+        env:
+          DATABASE_URL: postgresql+asyncpg://recongrid:recongrid@127.0.0.1:5433/recongrid_alembic
+        run: |
+          psql "postgresql://recongrid:recongrid@127.0.0.1:5433/recongrid" -v ON_ERROR_STOP=1 -c "CREATE DATABASE recongrid_alembic"
+          alembic upgrade head
+          alembic check
+
+      - name: Run PostgreSQL integration tests
+        run: |
+          pytest --postgres tests/integration
